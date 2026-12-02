@@ -127,3 +127,31 @@ pub async fn insert_comment(db: &WpDb, input: NewComment) -> Result<i64, CoreErr
 
     Ok(res.last_insert_id)
 }
+
+/// Update comment approval status (`wp_set_comment_status`: `'1'`, `'0'`, `'spam'`, `'trash'`).
+pub async fn set_comment_status(
+    db: &WpDb,
+    comment_id: i64,
+    status: &str,
+) -> Result<bool, CoreError> {
+    let table = db.table("comments")?;
+    let sql = format!("UPDATE {table} SET comment_approved = ?1 WHERE comment_ID = ?2");
+    let res = db
+        .execute(
+            sql,
+            vec![
+                SqlValue::Text(status.to_string()),
+                SqlValue::Int(comment_id),
+            ],
+        )
+        .await?;
+    Ok(res.rows_affected > 0)
+}
+
+/// Delete a comment (`wp_delete_comment`).
+pub async fn delete_comment(db: &WpDb, comment_id: i64) -> Result<bool, CoreError> {
+    let table = db.table("comments")?;
+    let sql = format!("DELETE FROM {table} WHERE comment_ID = ?1");
+    let res = db.execute(sql, vec![SqlValue::Int(comment_id)]).await?;
+    Ok(res.rows_affected > 0)
+}

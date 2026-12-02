@@ -7,12 +7,13 @@ use axum::routing::get;
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use wp_auth::routes::{extract_current_user, AuthState};
+use wp_core::multisite::get_sites;
 use wp_core::nav_menu::get_nav_menus;
 use wp_core::post::{delete_post, get_post, update_post};
 use wp_core::query::{run_query, WpQueryArgs};
 use wp_core::revision::save_post_revision;
-use wp_core::taxonomy::get_terms;
-use wp_formatting::{esc_attr, esc_html};
+use wp_core::taxonomy::{get_terms, insert_term};
+use wp_formatting::{esc_attr, esc_html, sanitize_title};
 use wp_hooks::plugins::{HelloRustPlugin, PluginManager};
 use wp_hooks::HookRegistry;
 
@@ -34,6 +35,14 @@ struct PostEditForm {
 }
 
 #[derive(Deserialize)]
+struct NewTagForm {
+    nonce: String,
+    tag_name: String,
+    slug: String,
+    description: String,
+}
+
+#[derive(Deserialize)]
 struct AjaxQuery {
     action: Option<String>,
 }
@@ -41,7 +50,10 @@ struct AjaxQuery {
 pub fn extra_admin_routes() -> Router<AuthState> {
     Router::new()
         .route("/wp-admin/post.php", get(post_edit_get).post(post_edit_post))
-        .route("/wp-admin/edit-tags.php", get(edit_tags_handler))
+        .route(
+            "/wp-admin/edit-tags.php",
+            get(edit_tags_handler).post(create_tag_handler),
+        )
         .route("/wp-admin/export.php", get(export_wxr_handler))
         .route(
             "/wp-admin/admin-ajax.php",
@@ -50,6 +62,8 @@ pub fn extra_admin_routes() -> Router<AuthState> {
         .route("/wp-admin/themes.php", get(themes_handler))
         .route("/wp-admin/plugins.php", get(plugins_admin_handler))
         .route("/wp-admin/nav-menus.php", get(nav_menus_admin_handler))
+        .route("/wp-admin/network/index.php", get(network_sites_handler))
+        .route("/wp-admin/network/sites.php", get(network_sites_handler))
 }
 
 async fn post_edit_get(
@@ -159,10 +173,59 @@ async fn edit_tags_handler(
             t.count
         ));
     }
+    let nonce = state.sessions.create_nonce(user.id, "wp_admin_new_tag");
     let body = format!(
-        "<table><thead><tr><th>ID</th><th>Name</th><th>Slug</th><th>Count</th></tr></thead><tbody>{rows}</tbody></table>"
+        r#"<table><thead><tr><th>ID</th><th>Name</th><th>Slug</th><th>Count</th></tr></thead><tbody>{rows}</tbody></table>
+<div class="card" style="margin-top:20px">
+  <h3>Add New Category</h3>
+  <form method="post" action="/wp-admin/edit-tags.php">
+    <input type="hidden" name="nonce" value="{nonce}" />
+    <label for="tag_name">Name</label>
+    <input type="text" id="tag_name" name="tag_name" required />
+    <label for="slug">Slug</label>
+    <input type="text" id="slug" name="slug" />
+    <label for="description">Description</label>
+    <textarea id="description" name="description" rows="3"></textarea>
+    <br />
+    <button type="submit">Add New Category</button>
+  </form>
+</div>"#
     );
     Html(admin_layout("Categories", &user.user_login, &body)).into_response()
+}
+
+async fn create_tag_handler(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Form(form): Form<NewTagForm>,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("edit_posts") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    if !state
+        .sessions
+        .verify_nonce(&form.nonce, user.id, "wp_admin_new_tag")
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid security nonce").into_response();
+    }
+
+    let slug = if form.slug.trim().is_empty() {
+        sanitize_title(&form.tag_name)
+    } else {
+        sanitize_title(&form.slug)
+    };
+    let _ = insert_term(
+        &state.core.db,
+        &form.tag_name,
+        &slug,
+        "category",
+        &form.description,
+    )
+    .await;
+    Redirect::to("/wp-admin/edit-tags.php").into_response()
 }
 
 async fn export_wxr_handler(
@@ -322,4 +385,35 @@ async fn nav_menus_admin_handler(
         format!("<table><thead><tr><th>ID</th><th>Name</th><th>Slug</th></tr></thead><tbody>{rows}</tbody></table>")
     };
     Html(admin_layout("Menus", &user.user_login, &body)).into_response()
+}
+
+async fn network_sites_handler(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let sites = get_sites(&state.core.db).await.unwrap_or_default();
+    let body = if sites.is_empty() {
+        "<div class=\"card\"><p>Single-site installation (Multisite network not active).</p></div>"
+            .to_string()
+    } else {
+        let mut rows = String::new();
+        for s in sites {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                s.blog_id,
+                esc_html(&s.domain),
+                esc_html(&s.path),
+                s.public
+            ));
+        }
+        format!("<table><thead><tr><th>Blog ID</th><th>Domain</th><th>Path</th><th>Public</th></tr></thead><tbody>{rows}</tbody></table>")
+    };
+    Html(admin_layout("Network Sites", &user.user_login, &body)).into_response()
 }

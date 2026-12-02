@@ -2,6 +2,7 @@
 
 use wp_core::comment::WpComment;
 use wp_core::post::WpPost;
+use wp_core::widgets::{SearchWidget, WpWidget};
 use wp_formatting::shortcodes::ShortcodeRegistry;
 use wp_formatting::{esc_html, esc_url};
 
@@ -20,6 +21,7 @@ fn layout(site: &SiteContext<'_>, page_title: &str, body: &str) -> String {
     let blogname = esc_html(site.blogname);
     let desc = esc_html(site.blogdescription);
     let home = esc_url("/");
+    let search_widget = SearchWidget.render("");
 
     format!(
         r#"<!DOCTYPE html>
@@ -44,6 +46,7 @@ fn layout(site: &SiteContext<'_>, page_title: &str, body: &str) -> String {
   <header>
     <h1><a href="{home}">{blogname}</a></h1>
     <p>{desc}</p>
+    {search_widget}
   </header>
   <main>{body}</main>
   <footer>Powered by <strong>wp-rust</strong> &middot; <a href="/wp-sitemap.xml">Sitemap</a> &middot; <a href="/feed">RSS</a></footer>

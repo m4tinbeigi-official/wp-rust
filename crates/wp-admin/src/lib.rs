@@ -3,7 +3,7 @@
 pub mod extra;
 pub mod install;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::get;
@@ -11,7 +11,7 @@ use axum::{Form, Router};
 use serde::Deserialize;
 use wp_auth::password::wp_hash_password;
 use wp_auth::routes::{extract_current_user, AuthState};
-use wp_core::comment::get_comments;
+use wp_core::comment::{delete_comment, get_comments, set_comment_status};
 use wp_core::media::list_attachments;
 use wp_core::post::{insert_post, NewPost};
 use wp_core::query::{run_query, WpQueryArgs};
@@ -358,9 +358,16 @@ fn render_options_form(
     )
 }
 
+#[derive(Deserialize)]
+struct CommentActionQuery {
+    action: Option<String>,
+    c: Option<i64>,
+}
+
 async fn edit_comments_handler(
     State(state): State<AuthState>,
     headers: HeaderMap,
+    Query(q): Query<CommentActionQuery>,
 ) -> impl IntoResponse {
     let Some((user, caps)) = extract_current_user(&state, &headers).await else {
         return Redirect::to("/wp-login.php").into_response();
@@ -369,22 +376,44 @@ async fn edit_comments_handler(
         return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
     }
 
+    if let (Some(action), Some(cid)) = (q.action.as_deref(), q.c) {
+        match action {
+            "approve" => {
+                let _ = set_comment_status(&state.core.db, cid, "1").await;
+            }
+            "unapprove" => {
+                let _ = set_comment_status(&state.core.db, cid, "0").await;
+            }
+            "delete" => {
+                let _ = delete_comment(&state.core.db, cid).await;
+            }
+            _ => {}
+        }
+        return Redirect::to("/wp-admin/edit-comments.php").into_response();
+    }
+
     let comments = get_comments(&state.core.db, None, false)
         .await
         .unwrap_or_default();
     let mut rows = String::new();
     for c in comments {
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>\
+             <a href=\"/wp-admin/edit-comments.php?action=approve&c={}\">Approve</a> | \
+             <a href=\"/wp-admin/edit-comments.php?action=unapprove&c={}\">Unapprove</a> | \
+             <a href=\"/wp-admin/edit-comments.php?action=delete&c={}\">Delete</a></td></tr>",
             c.comment_id,
             esc_html(&c.comment_author),
             esc_html(&c.comment_content),
-            esc_html(&c.comment_approved)
+            esc_html(&c.comment_approved),
+            c.comment_id,
+            c.comment_id,
+            c.comment_id
         ));
     }
 
     let body = format!(
-        "<table><thead><tr><th>ID</th><th>Author</th><th>Comment</th><th>Approved</th></tr></thead><tbody>{rows}</tbody></table>"
+        "<table><thead><tr><th>ID</th><th>Author</th><th>Comment</th><th>Approved</th><th>Actions</th></tr></thead><tbody>{rows}</tbody></table>"
     );
     Html(admin_layout("Comments", &user.user_login, &body)).into_response()
 }

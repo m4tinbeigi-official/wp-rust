@@ -11,9 +11,9 @@ use wp_auth::routes::{extract_current_user, AuthState};
 use wp_core::comment::{get_comments, insert_comment, NewComment};
 use wp_core::media::{insert_attachment, list_attachments};
 use wp_core::nav_menu::{get_nav_menu_items, get_nav_menus};
-use wp_core::post::{delete_post, get_post, insert_post, NewPost, WpPost};
+use wp_core::post::{delete_post, get_post, insert_post, update_post, NewPost, WpPost};
 use wp_core::query::{run_query, WpQueryArgs};
-use wp_core::revision::get_post_revisions;
+use wp_core::revision::{get_post_revisions, save_post_revision};
 use wp_core::taxonomy::get_terms;
 use wp_core::user::list_users;
 use wp_formatting::blocks::do_blocks;
@@ -110,7 +110,10 @@ pub fn rest_router(state: AuthState) -> Router {
         .route("/wp-json/wp/v2/posts", get(list_posts).post(create_post))
         .route(
             "/wp-json/wp/v2/posts/{id}",
-            get(get_single_post).delete(remove_post),
+            get(get_single_post)
+                .post(update_single_post)
+                .put(update_single_post)
+                .delete(remove_post),
         )
         .route("/wp-json/wp/v2/posts/{id}/revisions", get(list_revisions))
         .route("/wp-json/wp/v2/pages", get(list_pages))
@@ -125,7 +128,10 @@ pub fn rest_router(state: AuthState) -> Router {
             "/wp-json/wp/v2/comments",
             get(list_comments).post(create_comment),
         )
-        .route("/wp-json/wp/v2/settings", get(get_settings))
+        .route(
+            "/wp-json/wp/v2/settings",
+            get(get_settings).post(update_settings),
+        )
         .with_state(state)
 }
 
@@ -279,6 +285,48 @@ async fn create_post(
     }
 }
 
+async fn update_single_post(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<CreatePostBody>,
+) -> impl IntoResponse {
+    let Some((_user, caps)) = extract_current_user(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "code": "rest_not_logged_in" })),
+        )
+            .into_response();
+    };
+    if !caps.can("edit_posts") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "rest_cannot_edit" })),
+        )
+            .into_response();
+    }
+
+    let Ok(Some(existing)) = get_post(&state.core.db, id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "code": "rest_post_invalid_id" })),
+        )
+            .into_response();
+    };
+    let _ = save_post_revision(&state.core.db, &existing).await;
+
+    let content = body.content.unwrap_or(existing.post_content);
+    let status = body.status.unwrap_or(existing.post_status);
+    match update_post(&state.core.db, id, &body.title, &content, &status).await {
+        Ok(true) => match get_post(&state.core.db, id).await {
+            Ok(Some(p)) => (StatusCode::OK, Json(RestPost::from(p))).into_response(),
+            _ => (StatusCode::OK, Json(serde_json::json!({ "id": id }))).into_response(),
+        },
+        Ok(false) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "code": "rest_post_invalid_id" }))).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 async fn remove_post(
     State(state): State<AuthState>,
     headers: HeaderMap,
@@ -412,6 +460,45 @@ async fn get_settings(State(state): State<AuthState>, headers: HeaderMap) -> imp
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsBody {
+    title: Option<String>,
+    description: Option<String>,
+}
+
+async fn update_settings(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateSettingsBody>,
+) -> impl IntoResponse {
+    let Some((_user, caps)) = extract_current_user(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "code": "rest_not_logged_in" })),
+        )
+            .into_response();
+    };
+    if !caps.can("manage_options") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "rest_forbidden" })),
+        )
+            .into_response();
+    }
+
+    if let Some(ref title) = body.title {
+        let _ = state.core.options.update_option("blogname", title).await;
+    }
+    if let Some(ref desc) = body.description {
+        let _ = state
+            .core
+            .options
+            .update_option("blogdescription", desc)
+            .await;
+    }
+    get_settings(State(state), headers).await.into_response()
 }
 
 async fn list_revisions(

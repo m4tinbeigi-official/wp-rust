@@ -3,10 +3,14 @@
 use wp_admin::install::run_wp_install;
 use wp_auth::caps::UserCaps;
 use wp_auth::password::wp_check_password;
-use wp_core::comment::{get_comments, insert_comment, NewComment};
+use wp_core::comment::{
+    delete_comment, get_comments, insert_comment, set_comment_status, NewComment,
+};
+use wp_core::multisite::get_sites;
 use wp_core::post::{get_post, update_post};
 use wp_core::query::{query_posts_by_term, run_query, WpQueryArgs};
 use wp_core::revision::{get_post_revisions, save_post_revision};
+use wp_core::taxonomy::{get_terms, insert_term};
 use wp_core::user::get_user_by_login;
 use wp_core::WpCore;
 use wp_db::WpDb;
@@ -100,6 +104,18 @@ async fn full_wordpress_install_and_crud_lifecycle() {
     assert_eq!(updated.post_title, "Updated Title");
     let revs = get_post_revisions(&core.db, post.id).await.unwrap();
     assert_eq!(revs.len(), 1);
+
+    // 6. Term insertion, comment moderation, and multisite fallback
+    let tt_id = insert_term(&core.db, "Rust", "rust", "category", "Rust posts")
+        .await
+        .unwrap();
+    assert!(tt_id > 0);
+    assert_eq!(get_terms(&core.db, "category").await.unwrap().len(), 2);
+
+    assert!(set_comment_status(&core.db, cid, "0").await.unwrap());
+    assert_eq!(get_comments(&core.db, Some(post.id), true).await.unwrap().len(), 0);
+    assert!(delete_comment(&core.db, cid).await.unwrap());
+    assert_eq!(get_sites(&core.db).await.unwrap().len(), 0);
 
     let _ = std::fs::remove_file(&temp_db);
 }

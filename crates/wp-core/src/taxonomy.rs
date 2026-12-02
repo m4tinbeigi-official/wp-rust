@@ -78,3 +78,41 @@ pub async fn get_object_terms(
         .await?;
     Ok(rows.into_iter().filter_map(WpTerm::from_row).collect())
 }
+
+/// Insert a new term and taxonomy entry (`wp_insert_term`).
+pub async fn insert_term(
+    db: &WpDb,
+    name: &str,
+    slug: &str,
+    taxonomy: &str,
+    description: &str,
+) -> Result<i64, CoreError> {
+    let terms = db.table("terms")?;
+    let tt = db.table("term_taxonomy")?;
+
+    let term_res = db
+        .execute(
+            format!("INSERT INTO {terms} (name, slug, term_group) VALUES (?1, ?2, 0)"),
+            vec![
+                SqlValue::Text(name.to_string()),
+                SqlValue::Text(slug.to_string()),
+            ],
+        )
+        .await?;
+
+    let tt_res = db
+        .execute(
+            format!(
+                "INSERT INTO {tt} (term_id, taxonomy, description, parent, count) \
+                 VALUES (?1, ?2, ?3, 0, 0)"
+            ),
+            vec![
+                SqlValue::Int(term_res.last_insert_id),
+                SqlValue::Text(taxonomy.to_string()),
+                SqlValue::Text(description.to_string()),
+            ],
+        )
+        .await?;
+
+    Ok(tt_res.last_insert_id)
+}
