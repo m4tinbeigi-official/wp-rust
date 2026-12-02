@@ -22,6 +22,7 @@ use wp_core::WpCore;
 use wp_cron::WpCron;
 use wp_db::WpDb;
 use wp_formatting::shortcodes::ShortcodeRegistry;
+use wp_hooks::plugins::{HelloRustPlugin, PluginManager};
 use wp_hooks::HookRegistry;
 use wp_rest::rest_router;
 use wp_theme::feeds::{render_rss2, render_sitemap};
@@ -33,6 +34,7 @@ struct AppState {
     config: Arc<WpConfig>,
     core: WpCore,
     shortcodes: ShortcodeRegistry,
+    plugins: PluginManager,
 }
 
 #[derive(Serialize)]
@@ -92,18 +94,24 @@ async fn main() -> anyhow::Result<()> {
         table_prefix: config.table_prefix.clone(),
     };
 
+    let mut plugins = PluginManager::new();
+    plugins.register_plugin(HelloRustPlugin, &core.hooks);
+
     let state = AppState {
         config: Arc::new(config),
         core,
         shortcodes: ShortcodeRegistry::new(),
+        plugins,
     };
 
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/api/status", get(status_handler))
+        .route("/api/plugins", get(plugins_handler))
         .route("/api/posts", get(posts_handler))
         .route("/api/posts/{id}", get(post_detail_handler))
         .route("/api/terms/{taxonomy}", get(terms_handler))
+        .route("/wp-content/uploads/{*path}", get(uploads_handler))
         .fallback(get(frontend_handler))
         .with_state(state)
         .merge(auth_router(auth_state.clone()))
@@ -220,7 +228,7 @@ async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 5)",
+        engine: "wp-rust (Phase 6)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,
@@ -270,6 +278,46 @@ async fn post_detail_handler(
         }
         Ok(None) => (StatusCode::NOT_FOUND, "Post not found").into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn plugins_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.plugins.list())
+}
+
+async fn uploads_handler(
+    State(state): State<AppState>,
+    Path(rel_path): Path<String>,
+) -> impl IntoResponse {
+    let uploads_root = state.config.abspath.join("wp-content/uploads");
+    let Ok(base) = tokio::fs::canonicalize(&uploads_root).await else {
+        return (StatusCode::NOT_FOUND, "Uploads directory not found").into_response();
+    };
+
+    let candidate = base.join(rel_path.trim_start_matches('/'));
+    let Ok(resolved) = tokio::fs::canonicalize(&candidate).await else {
+        return (StatusCode::NOT_FOUND, "File not found").into_response();
+    };
+    if !resolved.starts_with(&base) {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+
+    match tokio::fs::read(&resolved).await {
+        Ok(bytes) => {
+            let mime = match resolved.extension().and_then(|e| e.to_str()) {
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("gif") => "image/gif",
+                Some("webp") => "image/webp",
+                Some("svg") => "image/svg+xml",
+                Some("pdf") => "application/pdf",
+                Some("css") => "text/css; charset=utf-8",
+                Some("js") => "application/javascript; charset=utf-8",
+                _ => "application/octet-stream",
+            };
+            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "File not found").into_response(),
     }
 }
 

@@ -3,6 +3,8 @@
 //! Provides thread-safe `add_action` / `do_action` and `add_filter` / `apply_filters`
 //! with priority ordering (`i32`, default `10`).
 
+pub mod plugins;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
