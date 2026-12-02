@@ -1,5 +1,7 @@
 //! WordPress Login & Session HTTP Handlers (`wp-login.php`).
 
+use std::path::PathBuf;
+
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect};
@@ -19,6 +21,7 @@ pub struct AuthState {
     pub core: WpCore,
     pub sessions: SessionManager,
     pub table_prefix: String,
+    pub wp_root: PathBuf,
 }
 
 #[derive(Deserialize)]

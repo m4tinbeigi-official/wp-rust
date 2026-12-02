@@ -1,10 +1,13 @@
 //! WordPress core domain models and queries (`wp-includes/{option,meta,post,taxonomy,query}.php`).
 
 pub mod comment;
+pub mod media;
 pub mod meta;
+pub mod nav_menu;
 pub mod options;
 pub mod post;
 pub mod query;
+pub mod revision;
 pub mod taxonomy;
 pub mod user;
 

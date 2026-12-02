@@ -7,9 +7,9 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{Html, IntoResponse};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
 use wp_admin::admin_router;
 use wp_auth::routes::{auth_router, AuthState};
@@ -92,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
                 .into_bytes(),
         ),
         table_prefix: config.table_prefix.clone(),
+        wp_root: config.abspath.clone(),
     };
 
     let mut plugins = PluginManager::new();
@@ -106,6 +107,8 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/robots.txt", get(robots_handler))
+        .route("/xmlrpc.php", post(xmlrpc_handler))
         .route("/api/status", get(status_handler))
         .route("/api/plugins", get(plugins_handler))
         .route("/api/posts", get(posts_handler))
@@ -167,13 +170,40 @@ async fn load_site_strings(core: &WpCore) -> (String, String, String) {
     (blogname, blogdescription, siteurl)
 }
 
-async fn frontend_handler(State(state): State<AppState>, uri: Uri) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct FrontendSearch {
+    s: Option<String>,
+}
+
+async fn frontend_handler(
+    State(state): State<AppState>,
+    Query(search): Query<FrontendSearch>,
+    uri: Uri,
+) -> impl IntoResponse {
     let (blogname, blogdescription, siteurl) = load_site_strings(&state.core).await;
     let site = SiteContext {
         blogname: &blogname,
         blogdescription: &blogdescription,
         siteurl: &siteurl,
     };
+
+    if let Some(ref q) = search.s {
+        let args = WpQueryArgs {
+            search: Some(q.clone()),
+            ..WpQueryArgs::default()
+        };
+        let posts = run_query(&state.core.db, args)
+            .await
+            .map(|r| r.posts)
+            .unwrap_or_default();
+        return Html(render_archive(
+            &site,
+            &format!("Search: {q}"),
+            &posts,
+            &state.shortcodes,
+        ))
+        .into_response();
+    }
 
     match match_permalink(uri.path()) {
         RouteMatch::Home => {
@@ -228,7 +258,7 @@ async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 6)",
+        engine: "wp-rust (Phase 7)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,
@@ -279,6 +309,35 @@ async fn post_detail_handler(
         Ok(None) => (StatusCode::NOT_FOUND, "Post not found").into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+async fn robots_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "User-agent: *\nDisallow: /wp-admin/\nAllow: /wp-admin/admin-ajax.php\nSitemap: /wp-sitemap.xml\n",
+    )
+}
+
+async fn xmlrpc_handler(body: String) -> impl IntoResponse {
+    let xml = if body.contains("system.listMethods") {
+        r#"<?xml version="1.0"?>
+<methodResponse><params><param><value><array><data>
+  <value><string>system.listMethods</string></value>
+  <value><string>wp.getUsersBlogs</string></value>
+</data></array></value></param></params></methodResponse>"#
+    } else {
+        r#"<?xml version="1.0"?>
+<methodResponse><fault><value><struct>
+  <member><name>faultCode</name><value><int>403</int></value></member>
+  <member><name>faultString</name><value><string>XML-RPC method not enabled.</string></value></member>
+</struct></value></fault></methodResponse>"#
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        xml,
+    )
 }
 
 async fn plugins_handler(State(state): State<AppState>) -> impl IntoResponse {

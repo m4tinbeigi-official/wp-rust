@@ -6,10 +6,13 @@ use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::get;
 use axum::{Form, Router};
 use serde::Deserialize;
+use wp_auth::password::wp_hash_password;
 use wp_auth::routes::{extract_current_user, AuthState};
 use wp_core::comment::get_comments;
+use wp_core::media::list_attachments;
 use wp_core::post::{insert_post, NewPost};
 use wp_core::query::{run_query, WpQueryArgs};
+use wp_core::user::{create_user, list_users};
 use wp_formatting::{esc_attr, esc_html, sanitize_title};
 
 #[derive(Deserialize)]
@@ -28,6 +31,15 @@ struct GeneralOptionsForm {
     blogdescription: String,
 }
 
+#[derive(Deserialize)]
+struct NewUserForm {
+    nonce: String,
+    user_login: String,
+    user_email: String,
+    user_pass: String,
+    role: String,
+}
+
 /// Build the `/wp-admin` router.
 pub fn admin_router(state: AuthState) -> Router {
     Router::new()
@@ -38,6 +50,11 @@ pub fn admin_router(state: AuthState) -> Router {
         .route(
             "/wp-admin/post-new.php",
             get(new_post_get).post(new_post_post),
+        )
+        .route("/wp-admin/upload.php", get(media_library_handler))
+        .route(
+            "/wp-admin/users.php",
+            get(users_get).post(users_post),
         )
         .route(
             "/wp-admin/options-general.php",
@@ -80,7 +97,9 @@ fn admin_layout(title: &str, username: &str, body: &str) -> String {
     <a href="/wp-admin/index.php">Dashboard</a>
     <a href="/wp-admin/edit.php">Posts</a>
     <a href="/wp-admin/post-new.php">Add New Post</a>
+    <a href="/wp-admin/upload.php">Media</a>
     <a href="/wp-admin/edit-comments.php">Comments</a>
+    <a href="/wp-admin/users.php">Users</a>
     <a href="/wp-admin/options-general.php">General Settings</a>
     <a href="/">View Site</a>
     <a href="/wp-login.php?action=logout">Log Out</a>
@@ -363,4 +382,116 @@ async fn edit_comments_handler(
         "<table><thead><tr><th>ID</th><th>Author</th><th>Comment</th><th>Approved</th></tr></thead><tbody>{rows}</tbody></table>"
     );
     Html(admin_layout("Comments", &user.user_login, &body)).into_response()
+}
+
+async fn media_library_handler(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("upload_files") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let items = list_attachments(&state.core.db, 50).await.unwrap_or_default();
+    let mut rows = String::new();
+    for m in items {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td></tr>",
+            m.id,
+            esc_attr(&m.guid),
+            esc_html(&m.post_title),
+            esc_html(&m.post_mime_type),
+            esc_html(&m.post_date)
+        ));
+    }
+    let body = format!(
+        "<table><thead><tr><th>ID</th><th>File</th><th>MIME</th><th>Date</th></tr></thead><tbody>{rows}</tbody></table>"
+    );
+    Html(admin_layout("Media Library", &user.user_login, &body)).into_response()
+}
+
+async fn users_get(State(state): State<AuthState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("list_users") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let users = list_users(&state.core.db, 50).await.unwrap_or_default();
+    let mut rows = String::new();
+    for u in users {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            u.id,
+            esc_html(&u.user_login),
+            esc_html(&u.display_name),
+            esc_html(&u.user_email)
+        ));
+    }
+    let nonce = state.sessions.create_nonce(user.id, "wp_admin_new_user");
+    let body = format!(
+        r#"<table><thead><tr><th>ID</th><th>Username</th><th>Name</th><th>Email</th></tr></thead><tbody>{rows}</tbody></table>
+<div class="card" style="margin-top:20px">
+  <h3>Add New User</h3>
+  <form method="post" action="/wp-admin/users.php">
+    <input type="hidden" name="nonce" value="{nonce}" />
+    <label for="user_login">Username</label>
+    <input type="text" id="user_login" name="user_login" required />
+    <label for="user_email">Email</label>
+    <input type="text" id="user_email" name="user_email" required />
+    <label for="user_pass">Password</label>
+    <input type="text" id="user_pass" name="user_pass" required />
+    <label for="role">Role</label>
+    <select id="role" name="role">
+      <option value="subscriber">Subscriber</option>
+      <option value="contributor">Contributor</option>
+      <option value="author">Author</option>
+      <option value="editor">Editor</option>
+      <option value="administrator">Administrator</option>
+    </select>
+    <br />
+    <button type="submit">Add User</button>
+  </form>
+</div>"#
+    );
+    Html(admin_layout("Users", &user.user_login, &body)).into_response()
+}
+
+async fn users_post(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Form(form): Form<NewUserForm>,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("edit_users") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    if !state
+        .sessions
+        .verify_nonce(&form.nonce, user.id, "wp_admin_new_user")
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid security nonce").into_response();
+    }
+
+    let hash = wp_hash_password(&form.user_pass);
+    match create_user(
+        &state.core.db,
+        &state.table_prefix,
+        &form.user_login,
+        &form.user_email,
+        &hash,
+        &form.user_login,
+        &form.role,
+    )
+    .await
+    {
+        Ok(_) => Redirect::to("/wp-admin/users.php").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }

@@ -1,16 +1,21 @@
 //! WordPress REST API (`wp-includes/rest-api.php` and `wp/v2` endpoints).
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use wp_auth::routes::{extract_current_user, AuthState};
 use wp_core::comment::{get_comments, insert_comment, NewComment};
+use wp_core::media::{insert_attachment, list_attachments};
+use wp_core::nav_menu::{get_nav_menu_items, get_nav_menus};
 use wp_core::post::{delete_post, get_post, insert_post, NewPost, WpPost};
 use wp_core::query::{run_query, WpQueryArgs};
+use wp_core::revision::get_post_revisions;
 use wp_core::taxonomy::get_terms;
+use wp_core::user::list_users;
 use wp_formatting::blocks::do_blocks;
 use wp_formatting::kses::wp_kses_post;
 use wp_formatting::{sanitize_title, wpautop};
@@ -107,10 +112,15 @@ pub fn rest_router(state: AuthState) -> Router {
             "/wp-json/wp/v2/posts/{id}",
             get(get_single_post).delete(remove_post),
         )
+        .route("/wp-json/wp/v2/posts/{id}/revisions", get(list_revisions))
         .route("/wp-json/wp/v2/pages", get(list_pages))
         .route("/wp-json/wp/v2/pages/{id}", get(get_single_post))
         .route("/wp-json/wp/v2/categories", get(list_categories))
         .route("/wp-json/wp/v2/tags", get(list_tags))
+        .route("/wp-json/wp/v2/menus", get(list_menus))
+        .route("/wp-json/wp/v2/menus/{id}/items", get(list_menu_items))
+        .route("/wp-json/wp/v2/media", get(list_media).post(upload_media))
+        .route("/wp-json/wp/v2/users", get(list_rest_users))
         .route(
             "/wp-json/wp/v2/comments",
             get(list_comments).post(create_comment),
@@ -152,9 +162,13 @@ async fn rest_index(State(state): State<AuthState>) -> impl IntoResponse {
         "namespaces": ["wp/v2"],
         "routes": [
             "/wp/v2/posts",
+            "/wp/v2/posts/{id}/revisions",
             "/wp/v2/pages",
             "/wp/v2/categories",
             "/wp/v2/tags",
+            "/wp/v2/menus",
+            "/wp/v2/media",
+            "/wp/v2/users",
             "/wp/v2/comments",
             "/wp/v2/settings"
         ]
@@ -398,4 +412,109 @@ async fn get_settings(State(state): State<AuthState>, headers: HeaderMap) -> imp
         })),
     )
         .into_response()
+}
+
+async fn list_revisions(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let Some((_user, caps)) = extract_current_user(&state, &headers).await else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "code": "rest_not_logged_in" }))).into_response();
+    };
+    if !caps.can("edit_posts") {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "code": "rest_forbidden" }))).into_response();
+    }
+    match get_post_revisions(&state.core.db, id).await {
+        Ok(revs) => {
+            let items: Vec<RestPost> = revs.into_iter().map(RestPost::from).collect();
+            (StatusCode::OK, Json(items)).into_response()
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn list_menus(State(state): State<AuthState>) -> impl IntoResponse {
+    match get_nav_menus(&state.core.db).await {
+        Ok(menus) => (StatusCode::OK, Json(menus)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn list_menu_items(
+    State(state): State<AuthState>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match get_nav_menu_items(&state.core.db, id).await {
+        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn list_media(State(state): State<AuthState>) -> impl IntoResponse {
+    match list_attachments(&state.core.db, 50).await {
+        Ok(items) => {
+            let rest: Vec<RestPost> = items.into_iter().map(RestPost::from).collect();
+            (StatusCode::OK, Json(rest)).into_response()
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    filename: Option<String>,
+}
+
+async fn upload_media(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Query(q): Query<UploadQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "code": "rest_not_logged_in" }))).into_response();
+    };
+    if !caps.can("upload_files") {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "code": "rest_cannot_upload" }))).into_response();
+    }
+
+    let filename = q
+        .filename
+        .or_else(|| {
+            headers
+                .get("x-filename")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "upload.bin".to_string());
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+
+    match insert_attachment(
+        &state.core.db,
+        &state.wp_root,
+        user.id,
+        &filename,
+        mime,
+        &body,
+    )
+    .await
+    {
+        Ok((id, guid)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "source_url": guid })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn list_rest_users(State(state): State<AuthState>) -> impl IntoResponse {
+    match list_users(&state.core.db, 50).await {
+        Ok(users) => (StatusCode::OK, Json(users)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
