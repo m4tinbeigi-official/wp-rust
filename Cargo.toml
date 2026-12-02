@@ -8,6 +8,7 @@ members = [
     "crates/wp-db",
     "crates/wp-formatting",
     "crates/wp-hooks",
+    "crates/wp-rest",
     "crates/wp-theme",
 ]
 
@@ -53,4 +54,5 @@ wp-core = { path = "crates/wp-core" }
 wp-db = { path = "crates/wp-db" }
 wp-formatting = { path = "crates/wp-formatting" }
 wp-hooks = { path = "crates/wp-hooks" }
+wp-rest = { path = "crates/wp-rest" }
 wp-theme = { path = "crates/wp-theme" }

@@ -21,6 +21,7 @@ use wp_core::WpCore;
 use wp_db::WpDb;
 use wp_formatting::shortcodes::ShortcodeRegistry;
 use wp_hooks::HookRegistry;
+use wp_rest::rest_router;
 use wp_theme::feeds::{render_rss2, render_sitemap};
 use wp_theme::rewrite::{match_permalink, RouteMatch};
 use wp_theme::templates::{render_404, render_archive, render_single, SiteContext};
@@ -99,7 +100,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/terms/{taxonomy}", get(terms_handler))
         .fallback(get(frontend_handler))
         .with_state(state)
-        .merge(auth_router(auth_state));
+        .merge(auth_router(auth_state.clone()))
+        .merge(rest_router(auth_state));
 
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -211,7 +213,7 @@ async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 3)",
+        engine: "wp-rust (Phase 4)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,

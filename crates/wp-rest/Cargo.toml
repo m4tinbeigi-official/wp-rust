@@ -1,0 +1,15 @@
+[package]
+name = "wp-rest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wp-auth = { path = "../wp-auth" }
+wp-core = { path = "../wp-core" }
+wp-db = { path = "../wp-db" }
+wp-formatting = { path = "../wp-formatting" }

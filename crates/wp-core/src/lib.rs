@@ -1,5 +1,6 @@
 //! WordPress core domain models and queries (`wp-includes/{option,meta,post,taxonomy,query}.php`).
 
+pub mod comment;
 pub mod meta;
 pub mod options;
 pub mod post;

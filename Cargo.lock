@@ -1060,6 +1060,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-rest"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wp-auth",
+ "wp-core",
+ "wp-db",
+ "wp-formatting",
+]
+
+[[package]]
 name = "wp-server"
 version = "0.1.0"
 dependencies = [
@@ -1076,6 +1090,7 @@ dependencies = [
  "wp-db",
  "wp-formatting",
  "wp-hooks",
+ "wp-rest",
  "wp-theme",
 ]
 
