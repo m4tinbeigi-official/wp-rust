@@ -1,4 +1,7 @@
-//! WordPress Admin Dashboard (`wp-admin/{admin,index,edit,post-new,options-general,edit-comments}.php`).
+//! WordPress Admin Dashboard (`wp-admin/{admin,index,edit,post-new,upload,users,options-general,edit-comments,install,site-health}.php`).
+
+pub mod extra;
+pub mod install;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -61,6 +64,8 @@ pub fn admin_router(state: AuthState) -> Router {
             get(options_general_get).post(options_general_post),
         )
         .route("/wp-admin/edit-comments.php", get(edit_comments_handler))
+        .merge(install::install_routes())
+        .merge(extra::extra_admin_routes())
         .with_state(state)
 }
 

@@ -117,3 +117,39 @@ pub async fn run_query(db: &WpDb, args: WpQueryArgs) -> Result<WpQueryResult, Co
         paged,
     })
 }
+
+/// Query published posts belonging to a taxonomy term slug (e.g. category archive).
+pub async fn query_posts_by_term(
+    db: &WpDb,
+    taxonomy: &str,
+    slug: &str,
+    limit: i64,
+) -> Result<Vec<WpPost>, CoreError> {
+    let posts = db.table("posts")?;
+    let tr = db.table("term_relationships")?;
+    let tt = db.table("term_taxonomy")?;
+    let terms = db.table("terms")?;
+    let sql = format!(
+        "SELECT p.ID, p.post_author, p.post_date, p.post_date_gmt, p.post_content, \
+         p.post_title, p.post_excerpt, p.post_status, p.comment_status, p.ping_status, p.post_name, \
+         p.post_modified, p.post_modified_gmt, p.post_parent, p.guid, p.menu_order, p.post_type, \
+         p.post_mime_type, p.comment_count \
+         FROM {posts} p \
+         INNER JOIN {tr} tr ON p.ID = tr.object_id \
+         INNER JOIN {tt} tt ON tr.term_taxonomy_id = tt.term_taxonomy_id \
+         INNER JOIN {terms} t ON tt.term_id = t.term_id \
+         WHERE tt.taxonomy = ?1 AND t.slug = ?2 AND p.post_status = 'publish' AND p.post_type = 'post' \
+         ORDER BY p.post_date DESC LIMIT ?3"
+    );
+    let rows = db
+        .query_rows(
+            sql,
+            vec![
+                SqlValue::Text(taxonomy.to_string()),
+                SqlValue::Text(slug.to_string()),
+                SqlValue::Int(limit.clamp(1, 100)),
+            ],
+        )
+        .await?;
+    Ok(rows.into_iter().filter_map(WpPost::from_row).collect())
+}

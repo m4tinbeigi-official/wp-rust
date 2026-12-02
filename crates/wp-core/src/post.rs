@@ -135,6 +135,33 @@ pub async fn insert_post(db: &WpDb, input: NewPost) -> Result<i64, CoreError> {
     Ok(res.last_insert_id)
 }
 
+/// Update an existing post (`wp_update_post`).
+pub async fn update_post(
+    db: &WpDb,
+    id: i64,
+    title: &str,
+    content: &str,
+    status: &str,
+) -> Result<bool, CoreError> {
+    let table = db.table("posts")?;
+    let sql = format!(
+        "UPDATE {table} SET post_title = ?1, post_content = ?2, post_status = ?3, \
+         post_modified = datetime('now'), post_modified_gmt = datetime('now') WHERE ID = ?4"
+    );
+    let res = db
+        .execute(
+            sql,
+            vec![
+                SqlValue::Text(title.to_string()),
+                SqlValue::Text(content.to_string()),
+                SqlValue::Text(status.to_string()),
+                SqlValue::Int(id),
+            ],
+        )
+        .await?;
+    Ok(res.rows_affected > 0)
+}
+
 /// Delete a post by ID (`wp_delete_post($id, true)`).
 pub async fn delete_post(db: &WpDb, id: i64) -> Result<bool, CoreError> {
     let table = db.table("posts")?;

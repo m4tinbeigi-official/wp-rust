@@ -1,5 +1,7 @@
 //! WordPress database abstraction layer (equivalent to `wp-includes/class-wpdb.php`).
 
+pub mod schema;
+
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::ptr;
@@ -9,7 +11,7 @@ use libsqlite3_sys::{
     sqlite3_close, sqlite3_column_count, sqlite3_column_int64, sqlite3_column_text,
     sqlite3_column_type, sqlite3_errmsg, sqlite3_finalize, sqlite3_last_insert_rowid,
     sqlite3_open_v2, sqlite3_prepare_v2, sqlite3_step, SQLITE_DONE, SQLITE_INTEGER, SQLITE_NULL,
-    SQLITE_OK, SQLITE_OPEN_READWRITE, SQLITE_ROW, SQLITE_TRANSIENT,
+    SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE, SQLITE_ROW, SQLITE_TRANSIENT,
 };
 use thiserror::Error;
 use wp_config::{DatabaseBackend, WpConfig};
@@ -95,11 +97,17 @@ impl Drop for StmtGuard {
 
 impl SqliteConn {
     fn open_read_write(path: &std::path::Path) -> Result<Self, DbError> {
+        Self::open_with_flags(path, SQLITE_OPEN_READWRITE)
+    }
+
+    fn open_create(path: &std::path::Path) -> Result<Self, DbError> {
+        Self::open_with_flags(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+    }
+
+    fn open_with_flags(path: &std::path::Path, flags: i32) -> Result<Self, DbError> {
         let c_path = CString::new(path.to_string_lossy().as_bytes())?;
         let mut raw: *mut sqlite3 = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_open_v2(c_path.as_ptr(), &mut raw, SQLITE_OPEN_READWRITE, ptr::null())
-        };
+        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, ptr::null()) };
         if rc != SQLITE_OK {
             let msg = if raw.is_null() {
                 "unable to open sqlite database".to_string()
@@ -243,6 +251,25 @@ impl WpDb {
         };
         db.health_check().await?;
         Ok(db)
+    }
+
+    /// Create or open a SQLite database at `db_path` (used by installer & integration tests).
+    pub async fn create_sqlite(db_path: PathBuf, prefix: String) -> Result<Self, DbError> {
+        let path_clone = db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = SqliteConn::open_create(&path_clone)?;
+            Ok::<_, DbError>(())
+        })
+        .await??;
+
+        let db = Self { db_path, prefix };
+        db.health_check().await?;
+        Ok(db)
+    }
+
+    /// Return the configured table prefix.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// Return the prefixed table name after validating identifier characters.

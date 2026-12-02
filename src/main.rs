@@ -6,17 +6,18 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode, Uri};
-use axum::response::{Html, IntoResponse};
+use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
 use wp_admin::admin_router;
 use wp_auth::routes::{auth_router, AuthState};
 use wp_auth::session::SessionManager;
 use wp_config::WpConfig;
+use wp_core::comment::{get_comments, insert_comment, NewComment};
 use wp_core::post::{get_post, get_post_by_name, WpPost};
-use wp_core::query::{run_query, WpQueryArgs};
+use wp_core::query::{query_posts_by_term, run_query, WpQueryArgs};
 use wp_core::taxonomy::{get_object_terms, get_terms, WpTerm};
 use wp_core::WpCore;
 use wp_cron::WpCron;
@@ -109,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/health", get(health_handler))
         .route("/robots.txt", get(robots_handler))
         .route("/xmlrpc.php", post(xmlrpc_handler))
+        .route("/wp-comments-post.php", post(comments_post_handler))
         .route("/api/status", get(status_handler))
         .route("/api/plugins", get(plugins_handler))
         .route("/api/posts", get(posts_handler))
@@ -237,17 +239,32 @@ async fn frontend_handler(
         }
         RouteMatch::DatePost { slug, .. } | RouteMatch::SingleSlug { slug } => {
             if let Ok(Some(post)) = get_post_by_name(&state.core.db, &slug, "post").await {
-                return Html(render_single(&site, &post, &state.shortcodes)).into_response();
+                let comments = get_comments(&state.core.db, Some(post.id), true)
+                    .await
+                    .unwrap_or_default();
+                return Html(render_single(&site, &post, &comments, &state.shortcodes))
+                    .into_response();
             }
             if let Ok(Some(page)) = get_post_by_name(&state.core.db, &slug, "page").await {
-                return Html(render_single(&site, &page, &state.shortcodes)).into_response();
+                let comments = get_comments(&state.core.db, Some(page.id), true)
+                    .await
+                    .unwrap_or_default();
+                return Html(render_single(&site, &page, &comments, &state.shortcodes))
+                    .into_response();
             }
             (StatusCode::NOT_FOUND, Html(render_404(&site))).into_response()
         }
         RouteMatch::Category { slug } => {
-            let res = run_query(&state.core.db, WpQueryArgs::default()).await;
-            let posts = res.map(|r| r.posts).unwrap_or_default();
-            Html(render_archive(&site, &slug, &posts, &state.shortcodes)).into_response()
+            let posts = query_posts_by_term(&state.core.db, "category", &slug, 20)
+                .await
+                .unwrap_or_default();
+            Html(render_archive(
+                &site,
+                &format!("Category: {slug}"),
+                &posts,
+                &state.shortcodes,
+            ))
+            .into_response()
         }
     }
 }
@@ -258,7 +275,7 @@ async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 7)",
+        engine: "wp-rust (Phase 10)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,
@@ -309,6 +326,35 @@ async fn post_detail_handler(
         Ok(None) => (StatusCode::NOT_FOUND, "Post not found").into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct CommentPostForm {
+    comment_post_id: i64,
+    author: String,
+    email: String,
+    comment: String,
+}
+
+async fn comments_post_handler(
+    State(state): State<AppState>,
+    Form(form): Form<CommentPostForm>,
+) -> impl IntoResponse {
+    let new_comment = NewComment {
+        post_id: form.comment_post_id,
+        author: form.author,
+        author_email: form.email,
+        author_url: String::new(),
+        content: wp_formatting::kses::wp_kses_post(&form.comment),
+        approved: true,
+        parent: 0,
+        user_id: 0,
+    };
+    let _ = insert_comment(&state.core.db, new_comment).await;
+    if let Ok(Some(post)) = get_post(&state.core.db, form.comment_post_id).await {
+        return Redirect::to(&format!("/{}/", post.post_name)).into_response();
+    }
+    Redirect::to("/").into_response()
 }
 
 async fn robots_handler() -> impl IntoResponse {

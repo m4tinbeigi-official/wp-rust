@@ -1,0 +1,263 @@
+//! Additional WordPress Admin screens (`post.php`, `edit-tags.php`, `export.php`, `admin-ajax.php`, `themes.php`).
+
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect};
+use axum::routing::get;
+use axum::{Form, Json, Router};
+use serde::Deserialize;
+use wp_auth::routes::{extract_current_user, AuthState};
+use wp_core::post::{delete_post, get_post, update_post};
+use wp_core::query::{run_query, WpQueryArgs};
+use wp_core::revision::save_post_revision;
+use wp_core::taxonomy::get_terms;
+use wp_formatting::{esc_attr, esc_html};
+
+use crate::admin_layout;
+
+#[derive(Deserialize)]
+struct PostEditQuery {
+    post: i64,
+    action: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PostEditForm {
+    nonce: String,
+    post_id: i64,
+    post_title: String,
+    post_content: String,
+    post_status: String,
+}
+
+#[derive(Deserialize)]
+struct AjaxQuery {
+    action: Option<String>,
+}
+
+pub fn extra_admin_routes() -> Router<AuthState> {
+    Router::new()
+        .route("/wp-admin/post.php", get(post_edit_get).post(post_edit_post))
+        .route("/wp-admin/edit-tags.php", get(edit_tags_handler))
+        .route("/wp-admin/export.php", get(export_wxr_handler))
+        .route(
+            "/wp-admin/admin-ajax.php",
+            get(admin_ajax_handler).post(admin_ajax_handler),
+        )
+        .route("/wp-admin/themes.php", get(themes_handler))
+}
+
+async fn post_edit_get(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Query(q): Query<PostEditQuery>,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("edit_posts") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    if q.action.as_deref() == Some("delete") && caps.can("delete_posts") {
+        let _ = delete_post(&state.core.db, q.post).await;
+        return Redirect::to("/wp-admin/edit.php").into_response();
+    }
+
+    let Ok(Some(post)) = get_post(&state.core.db, q.post).await else {
+        return (StatusCode::NOT_FOUND, "Post not found").into_response();
+    };
+    let nonce = state.sessions.create_nonce(user.id, "wp_admin_edit_post");
+
+    let body = format!(
+        r#"<div class="card">
+  <form method="post" action="/wp-admin/post.php">
+    <input type="hidden" name="nonce" value="{nonce}" />
+    <input type="hidden" name="post_id" value="{}" />
+    <label for="post_title">Title</label>
+    <input type="text" id="post_title" name="post_title" value="{}" required />
+    <label for="post_content">Content</label>
+    <textarea id="post_content" name="post_content" rows="10">{}</textarea>
+    <label for="post_status">Status</label>
+    <select id="post_status" name="post_status">
+      <option value="publish" {}>Published</option>
+      <option value="draft" {}>Draft</option>
+    </select>
+    <br />
+    <button type="submit">Update</button>
+  </form>
+</div>"#,
+        post.id,
+        esc_attr(&post.post_title),
+        esc_html(&post.post_content),
+        if post.post_status == "publish" { "selected" } else { "" },
+        if post.post_status == "draft" { "selected" } else { "" },
+    );
+    Html(admin_layout("Edit Post", &user.user_login, &body)).into_response()
+}
+
+async fn post_edit_post(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Form(form): Form<PostEditForm>,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("edit_posts") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    if !state
+        .sessions
+        .verify_nonce(&form.nonce, user.id, "wp_admin_edit_post")
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid security nonce").into_response();
+    }
+
+    if let Ok(Some(existing)) = get_post(&state.core.db, form.post_id).await {
+        let _ = save_post_revision(&state.core.db, &existing).await;
+    }
+
+    match update_post(
+        &state.core.db,
+        form.post_id,
+        &form.post_title,
+        &form.post_content,
+        &form.post_status,
+    )
+    .await
+    {
+        Ok(_) => Redirect::to("/wp-admin/edit.php").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn edit_tags_handler(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("edit_posts") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let cats = get_terms(&state.core.db, "category").await.unwrap_or_default();
+    let mut rows = String::new();
+    for t in cats {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            t.term_id,
+            esc_html(&t.name),
+            esc_html(&t.slug),
+            t.count
+        ));
+    }
+    let body = format!(
+        "<table><thead><tr><th>ID</th><th>Name</th><th>Slug</th><th>Count</th></tr></thead><tbody>{rows}</tbody></table>"
+    );
+    Html(admin_layout("Categories", &user.user_login, &body)).into_response()
+}
+
+async fn export_wxr_handler(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((_user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let blogname = state
+        .core
+        .options
+        .get_option("blogname")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "WordPress".to_string());
+    let posts = run_query(
+        &state.core.db,
+        WpQueryArgs {
+            posts_per_page: 100,
+            ..WpQueryArgs::default()
+        },
+    )
+    .await
+    .map(|r| r.posts)
+    .unwrap_or_default();
+
+    let mut items = String::new();
+    for p in posts {
+        items.push_str(&format!(
+            "    <item>\n      <title>{}</title>\n      <wp:post_id>{}</wp:post_id>\n      <wp:post_type>{}</wp:post_type>\n      <wp:status>{}</wp:status>\n      <content:encoded><![CDATA[{}]]></content:encoded>\n    </item>\n",
+            esc_html(&p.post_title),
+            p.id,
+            esc_html(&p.post_type),
+            esc_html(&p.post_status),
+            p.post_content
+        ));
+    }
+
+    let wxr = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:wp="http://wordpress.org/export/1.2/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>{}</title>
+    <wp:wxr_version>1.2</wp:wxr_version>
+{items}  </channel>
+</rss>"#,
+        esc_html(&blogname)
+    );
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/xml; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"wordpress-export.xml\"",
+            ),
+        ],
+        wxr,
+    )
+        .into_response()
+}
+
+async fn admin_ajax_handler(
+    State(state): State<AuthState>,
+    Query(q): Query<AjaxQuery>,
+) -> impl IntoResponse {
+    let action = q.action.unwrap_or_default();
+    if action == "heartbeat" {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "wp-auth-check": true, "server_time": "ok" })),
+        )
+            .into_response();
+    }
+    state
+        .core
+        .hooks
+        .do_action(&format!("wp_ajax_{action}"), &[]);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "success": true, "action": action })),
+    )
+        .into_response()
+}
+
+async fn themes_handler(State(state): State<AuthState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let body = r#"<div class="card"><h2>Active Theme</h2><p><strong>wp-rust Native HTML5 Theme</strong> (Active)</p></div>"#;
+    Html(admin_layout("Themes", &user.user_login, body)).into_response()
+}

@@ -1,5 +1,6 @@
 //! WordPress HTML5 Theme Renderer (`wp-includes/template-loader.php`).
 
+use wp_core::comment::WpComment;
 use wp_core::post::WpPost;
 use wp_formatting::shortcodes::ShortcodeRegistry;
 use wp_formatting::{esc_html, esc_url};
@@ -75,17 +76,49 @@ pub fn render_archive(
     layout(site, heading, &items)
 }
 
-/// Render a single post or page.
+/// Render a single post or page with approved comments and comment form.
 pub fn render_single(
     site: &SiteContext<'_>,
     post: &WpPost,
+    comments: &[WpComment],
     shortcodes: &ShortcodeRegistry,
 ) -> String {
     let title = esc_html(&post.post_title);
     let date = esc_html(&post.post_date);
     let content = render_post_content(post, shortcodes);
+
+    let mut comments_html = String::new();
+    for c in comments {
+        comments_html.push_str(&format!(
+            "<div style=\"border-top:1px solid #8883;padding:.75rem 0\"><strong>{}</strong> <span class=\"meta\">{}</span><p>{}</p></div>",
+            esc_html(&c.comment_author),
+            esc_html(&c.comment_date),
+            esc_html(&c.comment_content)
+        ));
+    }
+
+    let comment_form = if post.comment_status == "open" {
+        format!(
+            r#"<section style="margin-top:2.5rem;border-top:1px solid #8884;padding-top:1.25rem">
+  <h3>Comments ({})</h3>
+  {comments_html}
+  <form method="post" action="/wp-comments-post.php" style="margin-top:1.5rem">
+    <input type="hidden" name="comment_post_id" value="{}" />
+    <p><label>Name<br /><input type="text" name="author" required style="width:100%;padding:6px" /></label></p>
+    <p><label>Email<br /><input type="email" name="email" required style="width:100%;padding:6px" /></label></p>
+    <p><label>Comment<br /><textarea name="comment" rows="4" required style="width:100%;padding:6px"></textarea></label></p>
+    <button type="submit">Post Comment</button>
+  </form>
+</section>"#,
+            comments.len(),
+            post.id
+        )
+    } else {
+        String::new()
+    };
+
     let body = format!(
-        "<article><h1>{title}</h1><div class=\"meta\">{date}</div><div>{content}</div></article>"
+        "<article><h1>{title}</h1><div class=\"meta\">{date}</div><div>{content}</div>{comment_form}</article>"
     );
     layout(site, &post.post_title, &body)
 }
