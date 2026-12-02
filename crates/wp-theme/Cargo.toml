@@ -1,0 +1,13 @@
+[package]
+name = "wp-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wp-core = { path = "../wp-core" }
+wp-formatting = { path = "../wp-formatting" }

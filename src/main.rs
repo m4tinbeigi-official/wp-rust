@@ -1,28 +1,33 @@
-//! WordPress Rust HTTP server entrypoint (Phase 0 + Phase 1 core APIs).
+//! WordPress Rust HTTP server entrypoint (Phase 0 + 1 + 2: Core, Formatting, Theme & Permalinks).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{header, StatusCode, Uri};
+use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 use wp_config::WpConfig;
-use wp_core::post::{get_post, WpPost};
+use wp_core::post::{get_post, get_post_by_name, WpPost};
 use wp_core::query::{run_query, WpQueryArgs};
 use wp_core::taxonomy::{get_object_terms, get_terms, WpTerm};
 use wp_core::WpCore;
 use wp_db::WpDb;
+use wp_formatting::shortcodes::ShortcodeRegistry;
 use wp_hooks::HookRegistry;
+use wp_theme::feeds::{render_rss2, render_sitemap};
+use wp_theme::rewrite::{match_permalink, RouteMatch};
+use wp_theme::templates::{render_404, render_archive, render_single, SiteContext};
 
 #[derive(Clone)]
 struct AppState {
     config: Arc<WpConfig>,
     core: WpCore,
+    shortcodes: ShortcodeRegistry,
 }
 
 #[derive(Serialize)]
@@ -71,14 +76,16 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         config: Arc::new(config),
         core,
+        shortcodes: ShortcodeRegistry::new(),
     };
 
     let app = Router::new()
-        .route("/", get(index_handler))
         .route("/health", get(health_handler))
+        .route("/api/status", get(status_handler))
         .route("/api/posts", get(posts_handler))
         .route("/api/posts/{id}", get(post_detail_handler))
         .route("/api/terms/{taxonomy}", get(terms_handler))
+        .fallback(get(frontend_handler))
         .with_state(state);
 
     let port: u16 = std::env::var("PORT")
@@ -105,13 +112,93 @@ fn resolve_wp_root() -> PathBuf {
     }
 }
 
-async fn index_handler(State(state): State<AppState>) -> impl IntoResponse {
+async fn load_site_strings(core: &WpCore) -> (String, String, String) {
+    let blogname = core
+        .options
+        .get_option("blogname")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "WordPress".to_string());
+    let blogdescription = core
+        .options
+        .get_option("blogdescription")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let siteurl = core
+        .options
+        .get_option("siteurl")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "http://127.0.0.1:8088".to_string());
+    (blogname, blogdescription, siteurl)
+}
+
+async fn frontend_handler(State(state): State<AppState>, uri: Uri) -> impl IntoResponse {
+    let (blogname, blogdescription, siteurl) = load_site_strings(&state.core).await;
+    let site = SiteContext {
+        blogname: &blogname,
+        blogdescription: &blogdescription,
+        siteurl: &siteurl,
+    };
+
+    match match_permalink(uri.path()) {
+        RouteMatch::Home => {
+            let res = run_query(&state.core.db, WpQueryArgs::default()).await;
+            let posts = res.map(|r| r.posts).unwrap_or_default();
+            Html(render_archive(&site, "Home", &posts, &state.shortcodes)).into_response()
+        }
+        RouteMatch::Feed => {
+            let res = run_query(&state.core.db, WpQueryArgs::default()).await;
+            let posts = res.map(|r| r.posts).unwrap_or_default();
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+                render_rss2(&site, &posts),
+            )
+                .into_response()
+        }
+        RouteMatch::Sitemap => {
+            let args = WpQueryArgs {
+                posts_per_page: 100,
+                ..WpQueryArgs::default()
+            };
+            let res = run_query(&state.core.db, args).await;
+            let posts = res.map(|r| r.posts).unwrap_or_default();
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                render_sitemap(&site, &posts),
+            )
+                .into_response()
+        }
+        RouteMatch::DatePost { slug, .. } | RouteMatch::SingleSlug { slug } => {
+            if let Ok(Some(post)) = get_post_by_name(&state.core.db, &slug, "post").await {
+                return Html(render_single(&site, &post, &state.shortcodes)).into_response();
+            }
+            if let Ok(Some(page)) = get_post_by_name(&state.core.db, &slug, "page").await {
+                return Html(render_single(&site, &page, &state.shortcodes)).into_response();
+            }
+            (StatusCode::NOT_FOUND, Html(render_404(&site))).into_response()
+        }
+        RouteMatch::Category { slug } => {
+            let res = run_query(&state.core.db, WpQueryArgs::default()).await;
+            let posts = res.map(|r| r.posts).unwrap_or_default();
+            Html(render_archive(&site, &slug, &posts, &state.shortcodes)).into_response()
+        }
+    }
+}
+
+async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let blogname = state.core.options.get_option("blogname").await.ok().flatten();
     let siteurl = state.core.options.get_option("siteurl").await.ok().flatten();
     let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 1)",
+        engine: "wp-rust (Phase 2)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,

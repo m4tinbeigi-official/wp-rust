@@ -870,6 +870,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-formatting"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "wp-hooks"
 version = "0.1.0"
 dependencies = [
@@ -892,5 +902,19 @@ dependencies = [
  "wp-config",
  "wp-core",
  "wp-db",
+ "wp-formatting",
  "wp-hooks",
+ "wp-theme",
+]
+
+[[package]]
+name = "wp-theme"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wp-core",
+ "wp-formatting",
 ]
