@@ -11,6 +11,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
+use wp_auth::routes::{auth_router, AuthState};
+use wp_auth::session::SessionManager;
 use wp_config::WpConfig;
 use wp_core::post::{get_post, get_post_by_name, WpPost};
 use wp_core::query::{run_query, WpQueryArgs};
@@ -73,6 +75,16 @@ async fn main() -> anyhow::Result<()> {
     core.hooks.do_action("init", &[]);
     tracing::info!("Initialized WpCore and preloaded autoload options");
 
+    let auth_state = AuthState {
+        core: core.clone(),
+        sessions: SessionManager::new(
+            std::env::var("WP_AUTH_SECRET")
+                .unwrap_or_else(|_| "wp-rust-session-secret".to_string())
+                .into_bytes(),
+        ),
+        table_prefix: config.table_prefix.clone(),
+    };
+
     let state = AppState {
         config: Arc::new(config),
         core,
@@ -86,7 +98,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/posts/{id}", get(post_detail_handler))
         .route("/api/terms/{taxonomy}", get(terms_handler))
         .fallback(get(frontend_handler))
-        .with_state(state);
+        .with_state(state)
+        .merge(auth_router(auth_state));
 
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -198,7 +211,7 @@ async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 2)",
+        engine: "wp-rust (Phase 3)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,

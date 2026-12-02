@@ -5,6 +5,7 @@ pub mod options;
 pub mod post;
 pub mod query;
 pub mod taxonomy;
+pub mod user;
 
 use thiserror::Error;
 use wp_db::{DbError, WpDb};
