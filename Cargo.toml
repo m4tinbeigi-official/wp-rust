@@ -4,6 +4,8 @@ members = [
     ".",
     "crates/wp-config",
     "crates/wp-db",
+    "crates/wp-hooks",
+    "crates/wp-core",
 ]
 
 [workspace.package]
@@ -38,4 +40,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wp-config = { path = "crates/wp-config" }
+wp-core = { path = "crates/wp-core" }
 wp-db = { path = "crates/wp-db" }
+wp-hooks = { path = "crates/wp-hooks" }

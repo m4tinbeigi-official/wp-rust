@@ -845,6 +845,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "wp-db",
+ "wp-hooks",
+]
+
+[[package]]
 name = "wp-db"
 version = "0.1.0"
 dependencies = [
@@ -854,6 +867,15 @@ dependencies = [
  "tokio",
  "tracing",
  "wp-config",
+]
+
+[[package]]
+name = "wp-hooks"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -868,5 +890,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wp-config",
+ "wp-core",
  "wp-db",
+ "wp-hooks",
 ]

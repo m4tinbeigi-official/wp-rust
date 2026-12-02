@@ -1,10 +1,10 @@
-//! WordPress Rust HTTP server entrypoint (Phase 0 bootstrap).
+//! WordPress Rust HTTP server entrypoint (Phase 0 + Phase 1 core APIs).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -12,12 +12,17 @@ use axum::{Json, Router};
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 use wp_config::WpConfig;
+use wp_core::post::{get_post, WpPost};
+use wp_core::query::{run_query, WpQueryArgs};
+use wp_core::taxonomy::{get_object_terms, get_terms, WpTerm};
+use wp_core::WpCore;
 use wp_db::WpDb;
+use wp_hooks::HookRegistry;
 
 #[derive(Clone)]
 struct AppState {
     config: Arc<WpConfig>,
-    db: WpDb,
+    core: WpCore,
 }
 
 #[derive(Serialize)]
@@ -33,6 +38,12 @@ struct SiteSummary {
 struct HealthResponse {
     status: &'static str,
     db: &'static str,
+}
+
+#[derive(Serialize)]
+struct PostDetail {
+    post: WpPost,
+    categories: Vec<WpTerm>,
 }
 
 #[tokio::main]
@@ -52,17 +63,22 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let db = WpDb::connect(&config).await?;
-    db.health_check().await?;
-    tracing::info!("Connected to WordPress database");
+    let hooks = HookRegistry::new();
+    let core = WpCore::init(db, hooks).await?;
+    core.hooks.do_action("init", &[]);
+    tracing::info!("Initialized WpCore and preloaded autoload options");
 
     let state = AppState {
         config: Arc::new(config),
-        db,
+        core,
     };
 
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/health", get(health_handler))
+        .route("/api/posts", get(posts_handler))
+        .route("/api/posts/{id}", get(post_detail_handler))
+        .route("/api/terms/{taxonomy}", get(terms_handler))
         .with_state(state);
 
     let port: u16 = std::env::var("PORT")
@@ -90,12 +106,12 @@ fn resolve_wp_root() -> PathBuf {
 }
 
 async fn index_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let blogname = state.db.get_option("blogname").await.ok().flatten();
-    let siteurl = state.db.get_option("siteurl").await.ok().flatten();
-    let published_posts = state.db.published_post_count().await.unwrap_or(0);
+    let blogname = state.core.options.get_option("blogname").await.ok().flatten();
+    let siteurl = state.core.options.get_option("siteurl").await.ok().flatten();
+    let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 0)",
+        engine: "wp-rust (Phase 1)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,
@@ -104,7 +120,7 @@ async fn index_handler(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
-    match state.db.health_check().await {
+    match state.core.db.health_check().await {
         Ok(()) => (
             StatusCode::OK,
             Json(HealthResponse {
@@ -119,5 +135,41 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
                 db: "disconnected",
             }),
         ),
+    }
+}
+
+async fn posts_handler(
+    State(state): State<AppState>,
+    Query(args): Query<WpQueryArgs>,
+) -> impl IntoResponse {
+    match run_query(&state.core.db, args).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn post_detail_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match get_post(&state.core.db, id).await {
+        Ok(Some(post)) => {
+            let categories = get_object_terms(&state.core.db, post.id, "category")
+                .await
+                .unwrap_or_default();
+            (StatusCode::OK, Json(PostDetail { post, categories })).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "Post not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn terms_handler(
+    State(state): State<AppState>,
+    Path(taxonomy): Path<String>,
+) -> impl IntoResponse {
+    match get_terms(&state.core.db, &taxonomy).await {
+        Ok(terms) => (StatusCode::OK, Json(terms)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
