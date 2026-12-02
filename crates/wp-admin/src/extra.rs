@@ -7,9 +7,11 @@ use axum::routing::get;
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use wp_auth::routes::{extract_current_user, AuthState};
+use wp_core::bookmarks::{get_bookmarks, insert_bookmark};
 use wp_core::multisite::get_sites;
 use wp_core::nav_menu::get_nav_menus;
 use wp_core::post::{delete_post, get_post, update_post};
+use wp_core::privacy::export_personal_data;
 use wp_core::query::{run_query, WpQueryArgs};
 use wp_core::revision::save_post_revision;
 use wp_core::taxonomy::{get_terms, insert_term};
@@ -64,6 +66,22 @@ pub fn extra_admin_routes() -> Router<AuthState> {
         .route("/wp-admin/nav-menus.php", get(nav_menus_admin_handler))
         .route("/wp-admin/network/index.php", get(network_sites_handler))
         .route("/wp-admin/network/sites.php", get(network_sites_handler))
+        .route(
+            "/wp-admin/options-reading.php",
+            get(options_reading_get).post(options_reading_post),
+        )
+        .route(
+            "/wp-admin/options-permalink.php",
+            get(options_permalink_get).post(options_permalink_post),
+        )
+        .route(
+            "/wp-admin/export-personal-data.php",
+            get(privacy_export_get).post(privacy_export_post),
+        )
+        .route(
+            "/wp-admin/link-manager.php",
+            get(links_get).post(links_post),
+        )
 }
 
 async fn post_edit_get(
@@ -416,4 +434,238 @@ async fn network_sites_handler(
         format!("<table><thead><tr><th>Blog ID</th><th>Domain</th><th>Path</th><th>Public</th></tr></thead><tbody>{rows}</tbody></table>")
     };
     Html(admin_layout("Network Sites", &user.user_login, &body)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ReadingForm {
+    nonce: String,
+    posts_per_page: String,
+}
+
+#[derive(Deserialize)]
+struct PermalinkForm {
+    nonce: String,
+    permalink_structure: String,
+}
+
+#[derive(Deserialize)]
+struct PrivacyForm {
+    email: String,
+}
+
+#[derive(Deserialize)]
+struct LinkForm {
+    nonce: String,
+    link_name: String,
+    link_url: String,
+    link_description: String,
+}
+
+async fn options_reading_get(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    let ppp = state
+        .core
+        .options
+        .get_option("posts_per_page")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "10".to_string());
+    let nonce = state.sessions.create_nonce(user.id, "wp_admin_reading");
+    let body = format!(
+        r#"<div class="card"><form method="post" action="/wp-admin/options-reading.php">
+  <input type="hidden" name="nonce" value="{nonce}" />
+  <label for="posts_per_page">Blog pages show at most</label>
+  <input type="text" id="posts_per_page" name="posts_per_page" value="{}" />
+  <br /><button type="submit">Save Changes</button>
+</form></div>"#,
+        esc_attr(&ppp)
+    );
+    Html(admin_layout("Reading Settings", &user.user_login, &body)).into_response()
+}
+
+async fn options_reading_post(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Form(form): Form<ReadingForm>,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    if !state
+        .sessions
+        .verify_nonce(&form.nonce, user.id, "wp_admin_reading")
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid security nonce").into_response();
+    }
+    let _ = state
+        .core
+        .options
+        .update_option("posts_per_page", form.posts_per_page.trim())
+        .await;
+    Redirect::to("/wp-admin/options-reading.php").into_response()
+}
+
+async fn options_permalink_get(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    let structure = state
+        .core
+        .options
+        .get_option("permalink_structure")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "/%postname%/".to_string());
+    let nonce = state.sessions.create_nonce(user.id, "wp_admin_permalink");
+    let body = format!(
+        r#"<div class="card"><form method="post" action="/wp-admin/options-permalink.php">
+  <input type="hidden" name="nonce" value="{nonce}" />
+  <label for="permalink_structure">Permalink Structure</label>
+  <input type="text" id="permalink_structure" name="permalink_structure" value="{}" />
+  <br /><button type="submit">Save Changes</button>
+</form></div>"#,
+        esc_attr(&structure)
+    );
+    Html(admin_layout("Permalink Settings", &user.user_login, &body)).into_response()
+}
+
+async fn options_permalink_post(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Form(form): Form<PermalinkForm>,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    if !state
+        .sessions
+        .verify_nonce(&form.nonce, user.id, "wp_admin_permalink")
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid security nonce").into_response();
+    }
+    let _ = state
+        .core
+        .options
+        .update_option("permalink_structure", form.permalink_structure.trim())
+        .await;
+    Redirect::to("/wp-admin/options-permalink.php").into_response()
+}
+
+async fn privacy_export_get(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    let body = r#"<div class="card"><form method="post" action="/wp-admin/export-personal-data.php">
+  <label for="email">User Email Address</label>
+  <input type="text" id="email" name="email" required />
+  <br /><button type="submit">Export Personal Data (JSON)</button>
+</form></div>"#;
+    Html(admin_layout("Export Personal Data", &user.user_login, body)).into_response()
+}
+
+async fn privacy_export_post(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Form(form): Form<PrivacyForm>,
+) -> impl IntoResponse {
+    let Some((_user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    match export_personal_data(&state.core.db, form.email.trim()).await {
+        Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn links_get(State(state): State<AuthState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    let links = get_bookmarks(&state.core.db).await.unwrap_or_default();
+    let mut rows = String::new();
+    for l in links {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td><a href=\"{}\">{}</a></td><td>{}</td></tr>",
+            l.link_id,
+            esc_attr(&l.link_url),
+            esc_html(&l.link_name),
+            esc_html(&l.link_description)
+        ));
+    }
+    let nonce = state.sessions.create_nonce(user.id, "wp_admin_links");
+    let body = format!(
+        r#"<table><thead><tr><th>ID</th><th>Name</th><th>Description</th></tr></thead><tbody>{rows}</tbody></table>
+<div class="card" style="margin-top:20px">
+  <h3>Add Link</h3>
+  <form method="post" action="/wp-admin/link-manager.php">
+    <input type="hidden" name="nonce" value="{nonce}" />
+    <label>Name</label><input type="text" name="link_name" required />
+    <label>URL</label><input type="text" name="link_url" required />
+    <label>Description</label><input type="text" name="link_description" />
+    <br /><button type="submit">Add Link</button>
+  </form>
+</div>"#
+    );
+    Html(admin_layout("Links", &user.user_login, &body)).into_response()
+}
+
+async fn links_post(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Form(form): Form<LinkForm>,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+    if !state
+        .sessions
+        .verify_nonce(&form.nonce, user.id, "wp_admin_links")
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid security nonce").into_response();
+    }
+    let _ = insert_bookmark(
+        &state.core.db,
+        &form.link_name,
+        &form.link_url,
+        &form.link_description,
+    )
+    .await;
+    Redirect::to("/wp-admin/link-manager.php").into_response()
 }

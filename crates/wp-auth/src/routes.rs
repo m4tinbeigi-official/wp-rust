@@ -8,12 +8,12 @@ use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::get;
 use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
-use wp_core::user::{get_user_by_email, get_user_by_id, get_user_by_login, WpUser};
+use wp_core::user::{create_user, get_user_by_email, get_user_by_id, get_user_by_login, WpUser};
 use wp_core::WpCore;
 use wp_formatting::esc_html;
 
 use crate::caps::UserCaps;
-use crate::password::wp_check_password;
+use crate::password::{wp_check_password, wp_hash_password};
 use crate::session::{SessionManager, SESSION_COOKIE_NAME};
 
 #[derive(Clone)]
@@ -31,9 +31,11 @@ pub struct LoginQuery {
 
 #[derive(Deserialize)]
 pub struct LoginForm {
-    pub log: String,
-    pub pwd: String,
+    pub log: Option<String>,
+    pub pwd: Option<String>,
     pub rememberme: Option<String>,
+    pub user_login: Option<String>,
+    pub user_email: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -88,15 +90,79 @@ async fn login_get(
             .into_response();
     }
 
-    let _ = &state;
+    if query.action.as_deref() == Some("register") {
+        let can_reg = state
+            .core
+            .options
+            .get_option("users_can_register")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if can_reg != "1" {
+            return (
+                StatusCode::FORBIDDEN,
+                Html(render_login_html(
+                    Some("User registration is currently not allowed."),
+                    true,
+                )),
+            )
+                .into_response();
+        }
+        return Html(render_register_html(None, false)).into_response();
+    }
+
     Html(render_login_html(None, false)).into_response()
 }
 
 async fn login_post(
     State(state): State<AuthState>,
+    Query(query): Query<LoginQuery>,
     Form(form): Form<LoginForm>,
 ) -> impl IntoResponse {
-    let login = form.log.trim();
+    if query.action.as_deref() == Some("register") {
+        let can_reg = state
+            .core
+            .options
+            .get_option("users_can_register")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if can_reg != "1" {
+            return (StatusCode::FORBIDDEN, "Registration disabled").into_response();
+        }
+        let u_login = form.user_login.unwrap_or_default();
+        let u_email = form.user_email.unwrap_or_default();
+        let u_pwd = form.pwd.unwrap_or_default();
+        let hash = wp_hash_password(&u_pwd);
+        return match create_user(
+            &state.core.db,
+            &state.table_prefix,
+            u_login.trim(),
+            u_email.trim(),
+            &hash,
+            u_login.trim(),
+            "subscriber",
+        )
+        .await
+        {
+            Ok(_) => Html(render_login_html(
+                Some("Registration complete. Please log in."),
+                false,
+            ))
+            .into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Html(render_register_html(Some(&e.to_string()), true)),
+            )
+                .into_response(),
+        };
+    }
+
+    let raw_log = form.log.unwrap_or_default();
+    let raw_pwd = form.pwd.unwrap_or_default();
+    let login = raw_log.trim();
     let user = if login.contains('@') {
         get_user_by_email(&state.core.db, login).await.ok().flatten()
     } else {
@@ -114,7 +180,7 @@ async fn login_post(
             .into_response();
     };
 
-    if !wp_check_password(&form.pwd, &user.user_pass) {
+    if !wp_check_password(&raw_pwd, &user.user_pass) {
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_login_html(
@@ -203,6 +269,34 @@ fn render_login_html(message: Option<&str>, is_error: bool) -> String {
       <input type="password" name="pwd" id="user_pass" required />
       <label><input type="checkbox" name="rememberme" value="forever" /> Remember Me</label>
       <button type="submit">Log In</button>
+    </form>
+  </div>
+</body>
+</html>"#
+    )
+}
+
+fn render_register_html(message: Option<&str>, is_error: bool) -> String {
+    let notice = match message {
+        Some(msg) => {
+            let cls = if is_error { "error" } else { "message" };
+            format!(r#"<div class="{cls}">{}</div>"#, esc_html(msg))
+        }
+        None => String::new(),
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Register &#8211; wp-rust</title></head>
+<body style="font-family:system-ui,sans-serif;background:#f0f0f1;display:grid;place-items:center;min-height:100vh;margin:0">
+  <div style="width:320px;background:#fff;padding:24px;border:1px solid #c3c4c7">
+    <h1>Register</h1>
+    {notice}
+    <form method="post" action="/wp-login.php?action=register">
+      <label>Username<br /><input type="text" name="user_login" required style="width:100%;padding:8px;margin-bottom:10px" /></label>
+      <label>Email<br /><input type="email" name="user_email" required style="width:100%;padding:8px;margin-bottom:10px" /></label>
+      <label>Password<br /><input type="password" name="pwd" required style="width:100%;padding:8px;margin-bottom:14px" /></label>
+      <button type="submit" style="width:100%;padding:9px;background:#2271b1;color:#fff;border:0">Register</button>
     </form>
   </div>
 </body>

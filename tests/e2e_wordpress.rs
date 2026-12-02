@@ -3,11 +3,13 @@
 use wp_admin::install::run_wp_install;
 use wp_auth::caps::UserCaps;
 use wp_auth::password::wp_check_password;
+use wp_core::bookmarks::{get_bookmarks, insert_bookmark};
 use wp_core::comment::{
     delete_comment, get_comments, insert_comment, set_comment_status, NewComment,
 };
 use wp_core::multisite::get_sites;
 use wp_core::post::{get_post, update_post};
+use wp_core::privacy::export_personal_data;
 use wp_core::query::{query_posts_by_term, run_query, WpQueryArgs};
 use wp_core::revision::{get_post_revisions, save_post_revision};
 use wp_core::taxonomy::{get_terms, insert_term};
@@ -116,6 +118,17 @@ async fn full_wordpress_install_and_crud_lifecycle() {
     assert_eq!(get_comments(&core.db, Some(post.id), true).await.unwrap().len(), 0);
     assert!(delete_comment(&core.db, cid).await.unwrap());
     assert_eq!(get_sites(&core.db).await.unwrap().len(), 0);
+
+    // 7. Bookmarks & Privacy export
+    let lid = insert_bookmark(&core.db, "Rust", "https://www.rust-lang.org", "Rust Lang")
+        .await
+        .unwrap();
+    assert!(lid > 0);
+    assert_eq!(get_bookmarks(&core.db).await.unwrap().len(), 1);
+    let privacy = export_personal_data(&core.db, "admin@example.com")
+        .await
+        .unwrap();
+    assert_eq!(privacy.user.unwrap().user_login, "admin");
 
     let _ = std::fs::remove_file(&temp_db);
 }

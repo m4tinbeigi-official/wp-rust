@@ -2,6 +2,7 @@
 
 pub mod feeds;
 pub mod rewrite;
+pub mod style_engine;
 pub mod templates;
 
 use wp_core::post::WpPost;
