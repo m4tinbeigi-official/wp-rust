@@ -7,11 +7,14 @@ use axum::routing::get;
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use wp_auth::routes::{extract_current_user, AuthState};
+use wp_core::nav_menu::get_nav_menus;
 use wp_core::post::{delete_post, get_post, update_post};
 use wp_core::query::{run_query, WpQueryArgs};
 use wp_core::revision::save_post_revision;
 use wp_core::taxonomy::get_terms;
 use wp_formatting::{esc_attr, esc_html};
+use wp_hooks::plugins::{HelloRustPlugin, PluginManager};
+use wp_hooks::HookRegistry;
 
 use crate::admin_layout;
 
@@ -45,6 +48,8 @@ pub fn extra_admin_routes() -> Router<AuthState> {
             get(admin_ajax_handler).post(admin_ajax_handler),
         )
         .route("/wp-admin/themes.php", get(themes_handler))
+        .route("/wp-admin/plugins.php", get(plugins_admin_handler))
+        .route("/wp-admin/nav-menus.php", get(nav_menus_admin_handler))
 }
 
 async fn post_edit_get(
@@ -260,4 +265,61 @@ async fn themes_handler(State(state): State<AuthState>, headers: HeaderMap) -> i
 
     let body = r#"<div class="card"><h2>Active Theme</h2><p><strong>wp-rust Native HTML5 Theme</strong> (Active)</p></div>"#;
     Html(admin_layout("Themes", &user.user_login, body)).into_response()
+}
+
+async fn plugins_admin_handler(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let mut mgr = PluginManager::new();
+    mgr.register_plugin(HelloRustPlugin, &HookRegistry::new());
+    let mut rows = String::new();
+    for p in mgr.list() {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>Active</td></tr>",
+            esc_html(p.name),
+            esc_html(p.version),
+            esc_html(p.description)
+        ));
+    }
+    let body = format!(
+        "<table><thead><tr><th>Plugin</th><th>Version</th><th>Description</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>"
+    );
+    Html(admin_layout("Plugins", &user.user_login, &body)).into_response()
+}
+
+async fn nav_menus_admin_handler(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, caps)) = extract_current_user(&state, &headers).await else {
+        return Redirect::to("/wp-login.php").into_response();
+    };
+    if !caps.can("manage_options") {
+        return (StatusCode::FORBIDDEN, "Insufficient permissions").into_response();
+    }
+
+    let menus = get_nav_menus(&state.core.db).await.unwrap_or_default();
+    let mut rows = String::new();
+    for m in menus {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            m.term_id,
+            esc_html(&m.name),
+            esc_html(&m.slug)
+        ));
+    }
+    let body = if rows.is_empty() {
+        "<div class=\"card\"><p>No navigation menus created yet.</p></div>".to_string()
+    } else {
+        format!("<table><thead><tr><th>ID</th><th>Name</th><th>Slug</th></tr></thead><tbody>{rows}</tbody></table>")
+    };
+    Html(admin_layout("Menus", &user.user_login, &body)).into_response()
 }

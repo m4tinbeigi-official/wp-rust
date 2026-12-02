@@ -13,3 +13,4 @@ wp-auth = { path = "../wp-auth" }
 wp-core = { path = "../wp-core" }
 wp-db = { path = "../wp-db" }
 wp-formatting = { path = "../wp-formatting" }
+wp-hooks = { path = "../wp-hooks" }
