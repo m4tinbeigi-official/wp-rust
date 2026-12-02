@@ -11,6 +11,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
+use wp_admin::admin_router;
 use wp_auth::routes::{auth_router, AuthState};
 use wp_auth::session::SessionManager;
 use wp_config::WpConfig;
@@ -18,6 +19,7 @@ use wp_core::post::{get_post, get_post_by_name, WpPost};
 use wp_core::query::{run_query, WpQueryArgs};
 use wp_core::taxonomy::{get_object_terms, get_terms, WpTerm};
 use wp_core::WpCore;
+use wp_cron::WpCron;
 use wp_db::WpDb;
 use wp_formatting::shortcodes::ShortcodeRegistry;
 use wp_hooks::HookRegistry;
@@ -76,6 +78,10 @@ async fn main() -> anyhow::Result<()> {
     core.hooks.do_action("init", &[]);
     tracing::info!("Initialized WpCore and preloaded autoload options");
 
+    let cron = WpCron::new();
+    cron.spawn_background_loop(core.clone(), 60);
+    tracing::info!("Started wp-cron background scheduler");
+
     let auth_state = AuthState {
         core: core.clone(),
         sessions: SessionManager::new(
@@ -101,7 +107,8 @@ async fn main() -> anyhow::Result<()> {
         .fallback(get(frontend_handler))
         .with_state(state)
         .merge(auth_router(auth_state.clone()))
-        .merge(rest_router(auth_state));
+        .merge(rest_router(auth_state.clone()))
+        .merge(admin_router(auth_state));
 
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -213,7 +220,7 @@ async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let published_posts = state.core.db.published_post_count().await.unwrap_or(0);
 
     Json(SiteSummary {
-        engine: "wp-rust (Phase 4)",
+        engine: "wp-rust (Phase 5)",
         wp_version: state.config.wp_version.clone(),
         blogname,
         siteurl,
